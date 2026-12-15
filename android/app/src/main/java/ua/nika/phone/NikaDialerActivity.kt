@@ -1,0 +1,742 @@
+/*
+ * Copyright 2026 Nika contributors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License"); you may not
+ * use this file except in compliance with the License. You may obtain a copy of
+ * the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+ * WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+ * License for the specific language governing permissions and limitations under
+ * the License.
+ */
+package ua.nika.phone
+
+import android.Manifest
+import android.app.Activity
+import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.telecom.PhoneAccountHandle
+import android.text.Editable
+import android.text.InputType
+import android.text.TextWatcher
+import android.view.KeyEvent
+import android.view.View
+import android.widget.AdapterView
+import android.widget.ArrayAdapter
+import android.widget.Button
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ListView
+import android.widget.TextView
+import android.widget.Toast
+
+/**
+ * Nika phone: the main screen. At the top: the menu (three dots) and the title. Then three tabs: "Dial", "Recent", "Contacts".
+ * One press on a row offers the call; a long press (double tap and hold) opens the menu of the row.
+ */
+class NikaDialerActivity : Activity() {
+  private lateinit var dialPanel: LinearLayout
+  private lateinit var recentPanel: LinearLayout
+  private lateinit var contactsPanel: LinearLayout
+  private lateinit var numberField: EditText
+  private lateinit var searchField: EditText
+  private lateinit var recentList: ListView
+  private lateinit var contactList: ListView
+  private lateinit var recentBar: LinearLayout
+  private lateinit var contactBar: LinearLayout
+  private lateinit var recentEmpty: TextView
+  private lateinit var contactEmpty: TextView
+  private val tabButtons = ArrayList<Button>()
+  private var tab = 0
+  private var recents: List<NikaCallLog.Item> = ArrayList<NikaCallLog.Item>()
+  private var allContacts: List<NikaContacts.Contact> = ArrayList<NikaContacts.Contact>()
+  private var shown: List<NikaContacts.Contact> = ArrayList<NikaContacts.Contact>()
+  private var recentMulti = false
+  private var contactMulti = false
+  private var recentDenied = false
+  private var contactDenied = false
+
+  companion object {
+    private const val REQ_PERMS = 41
+    private const val REQ_DEFAULT = 42
+  }
+
+  override fun onCreate(savedInstanceState: Bundle?) {
+    super.onCreate(savedInstanceState)
+    build()
+    readIntent(intent)
+    showTab(0)
+    askPermissions()
+    askDefaultOnce()
+    Updater.autoCheck(this) { text -> say(text) }
+    checkInstallIntent(intent)
+  }
+
+  /** The notification "the update is ready" opens the app with this mark: the installation starts. */
+  private fun checkInstallIntent(i: Intent?) {
+    if (i != null && i.getBooleanExtra("install_update", false)) {
+      i.removeExtra("install_update")
+      Updater.check(this, true) { text -> say(text) }
+    }
+  }
+
+  private fun say(text: String) {
+    Toast.makeText(this, text, Toast.LENGTH_LONG).show()
+    try {
+      window.decorView.announceForAccessibility(text)
+    } catch (e: Throwable) {
+      // the toast is enough
+    }
+  }
+
+  override fun onNewIntent(intent: Intent?) {
+    super.onNewIntent(intent)
+    setIntent(intent)
+    readIntent(intent)
+    showTab(0)
+    checkInstallIntent(intent)
+  }
+
+  /** A tel: link or "Dial" from another app fills the number. */
+  private fun readIntent(i: Intent?) {
+    if (i == null) return
+    val d: Uri? = i.data
+    if (d != null && "tel" == d.scheme) {
+      val n = d.schemeSpecificPart
+      if (!n.isNullOrEmpty()) {
+        numberField.setText(n)
+        numberField.setSelection(numberField.text.length)
+      }
+    }
+  }
+
+  override fun onResume() {
+    super.onResume()
+    NikaPhone.dialerOn = true
+    Updater.resumeIfAllowed(this) { text -> say(text) }
+    refreshButtons()
+    if (tab == 1) loadRecents()
+    if (tab == 2) loadContacts()
+  }
+
+  override fun onPause() {
+    super.onPause()
+    NikaPhone.dialerOn = false
+    NikaPhone.fieldFocused = false
+  }
+
+  // ---- the screen
+
+  private fun build() {
+    val root = LinearLayout(this)
+    root.orientation = LinearLayout.VERTICAL
+    root.fitsSystemWindows = true
+
+    val top = LinearLayout(this)
+    top.orientation = LinearLayout.HORIZONTAL
+    val menu = NikaPhone.makeButton(this, "⋮", Runnable { showMenu() })
+    menu.contentDescription = getString(R.string.nika_ph_menu)
+    top.addView(menu)
+    val title = NikaPhone.makeLabel(this, getString(R.string.nika_ph_app), 22f)
+    title.setPadding(NikaPhone.dp(this, 12), 0, 0, 0)
+    title.gravity = android.view.Gravity.CENTER_VERTICAL
+    top.addView(title)
+    root.addView(top)
+
+    val tabs = LinearLayout(this)
+    tabs.orientation = LinearLayout.HORIZONTAL
+    val names = intArrayOf(R.string.nika_ph_tab_dial, R.string.nika_ph_tab_recent, R.string.nika_ph_tab_contacts)
+    for (n in 0..2) {
+      val idx = n
+      val b = NikaPhone.makeButton(this, getString(names[n]), Runnable { showTab(idx) })
+      b.textSize = 16f
+      tabs.addView(b, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+      tabButtons.add(b)
+    }
+    root.addView(tabs)
+
+    // the dial tab
+    dialPanel = LinearLayout(this)
+    dialPanel.orientation = LinearLayout.VERTICAL
+    numberField = EditText(this)
+    numberField.inputType = InputType.TYPE_CLASS_PHONE
+    numberField.hint = getString(R.string.nika_ph_number_hint)
+    numberField.textSize = 26f
+    numberField.setOnFocusChangeListener { _, has -> NikaPhone.fieldFocused = has }
+    dialPanel.addView(numberField)
+    dialPanel.addView(NikaPhone.makeButton(this, getString(R.string.nika_ph_call), Runnable { callTyped() }))
+    dialPanel.addView(NikaPhone.makeButton(this, getString(R.string.nika_ph_add_contact), Runnable { addTyped() }).also { it.tag = "d_add" })
+    dialPanel.addView(NikaPhone.makeButton(this, getString(R.string.nika_ph_speed), Runnable { speedList() }).also { it.tag = "d_speed" })
+    root.addView(dialPanel)
+
+    // the recent tab
+    recentPanel = LinearLayout(this)
+    recentPanel.orientation = LinearLayout.VERTICAL
+    recentEmpty = NikaPhone.makeLabel(this, getString(R.string.nika_ph_no_calls), 18f)
+    recentPanel.addView(recentEmpty)
+    recentList = ListView(this)
+    recentList.onItemClickListener =
+      AdapterView.OnItemClickListener { _, _, pos, _ ->
+        if (!recentMulti) {
+          val item = recents.getOrNull(pos)
+          if (item != null) askCall(NikaCallLog.who(this, item), item.number)
+        }
+      }
+    recentList.onItemLongClickListener =
+      AdapterView.OnItemLongClickListener { _, _, pos, _ ->
+        if (!recentMulti) recentMenu(pos)
+        true
+      }
+    recentPanel.addView(recentList, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+    recentBar = LinearLayout(this)
+    recentBar.orientation = LinearLayout.VERTICAL
+    recentBar.addView(NikaPhone.makeButton(this, getString(R.string.nika_ph_delete_sel), Runnable { deleteSelectedRecents() }))
+    recentBar.addView(NikaPhone.makeButton(this, getString(R.string.nika_ph_cancel_sel), Runnable { recentMulti = false; renderRecents() }))
+    recentPanel.addView(recentBar)
+    root.addView(recentPanel, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+
+    // the contacts tab
+    contactsPanel = LinearLayout(this)
+    contactsPanel.orientation = LinearLayout.VERTICAL
+    searchField = EditText(this)
+    searchField.hint = getString(R.string.nika_ph_search_hint)
+    searchField.inputType = InputType.TYPE_CLASS_TEXT
+    searchField.setSingleLine(true)
+    searchField.setOnFocusChangeListener { _, has -> NikaPhone.fieldFocused = has }
+    searchField.addTextChangedListener(
+      object : TextWatcher {
+        override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+
+        override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+
+        override fun afterTextChanged(s: Editable?) {
+          applyFilter()
+        }
+      }
+    )
+    contactsPanel.addView(searchField)
+    contactsPanel.addView(NikaPhone.makeButton(this, getString(R.string.nika_ph_new_contact), Runnable { addContactDialog("") }).also { it.tag = "c_new" })
+    contactEmpty = NikaPhone.makeLabel(this, getString(R.string.nika_ph_no_contacts), 18f)
+    contactsPanel.addView(contactEmpty)
+    contactList = ListView(this)
+    contactList.onItemClickListener =
+      AdapterView.OnItemClickListener { _, _, pos, _ ->
+        if (!contactMulti) {
+          val c = shown.getOrNull(pos)
+          if (c != null) callContact(c)
+        }
+      }
+    contactList.onItemLongClickListener =
+      AdapterView.OnItemLongClickListener { _, _, pos, _ ->
+        if (!contactMulti) contactMenu(pos)
+        true
+      }
+    contactsPanel.addView(contactList, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+    contactBar = LinearLayout(this)
+    contactBar.orientation = LinearLayout.VERTICAL
+    contactBar.addView(NikaPhone.makeButton(this, getString(R.string.nika_ph_delete_sel), Runnable { deleteSelectedContacts() }))
+    contactBar.addView(NikaPhone.makeButton(this, getString(R.string.nika_ph_cancel_sel), Runnable { contactMulti = false; renderContacts() }))
+    contactsPanel.addView(contactBar)
+    root.addView(contactsPanel, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+
+    setContentView(root)
+  }
+
+  /** Shows or hides the buttons that the settings of the phone switch. */
+  private fun refreshButtons() {
+    for (panel in arrayOf(dialPanel, contactsPanel)) {
+      for (i in 0 until panel.childCount) {
+        val v = panel.getChildAt(i)
+        val t = v.tag
+        if (t is String) v.visibility = if (NikaPhone.on(this, t)) View.VISIBLE else View.GONE
+      }
+    }
+  }
+
+  private fun showTab(n: Int) {
+    tab = n
+    dialPanel.visibility = if (n == 0) View.VISIBLE else View.GONE
+    recentPanel.visibility = if (n == 1) View.VISIBLE else View.GONE
+    contactsPanel.visibility = if (n == 2) View.VISIBLE else View.GONE
+    for (i in 0 until tabButtons.size) tabButtons[i].isSelected = (i == n)
+    refreshButtons()
+    if (n == 1) loadRecents()
+    if (n == 2) loadContacts()
+  }
+
+  private fun toast(id: Int) {
+    Toast.makeText(this, id, Toast.LENGTH_SHORT).show()
+  }
+
+  // ---- permissions and the default phone
+
+  private fun missingPermissions(): Array<String> {
+    val all =
+      arrayOf(
+        Manifest.permission.CALL_PHONE,
+        Manifest.permission.READ_PHONE_STATE,
+        Manifest.permission.READ_CALL_LOG,
+        Manifest.permission.WRITE_CALL_LOG,
+        Manifest.permission.READ_CONTACTS,
+        Manifest.permission.WRITE_CONTACTS,
+        Manifest.permission.ANSWER_PHONE_CALLS,
+      )
+    val out = ArrayList<String>()
+    for (p in all) {
+      if (checkSelfPermission(p) != PackageManager.PERMISSION_GRANTED) out.add(p)
+    }
+    return out.toTypedArray()
+  }
+
+  private fun askPermissions() {
+    try {
+      val need = missingPermissions()
+      if (need.isNotEmpty()) requestPermissions(need, REQ_PERMS)
+    } catch (e: Throwable) {
+      // the screens say that there is no permission
+    }
+  }
+
+  override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+    super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+    if (tab == 1) loadRecents()
+    if (tab == 2) loadContacts()
+  }
+
+  private fun askDefaultOnce() {
+    if (NikaPhone.isDefault(this)) return
+    val p = NikaPhone.prefs(this)
+    if (p.getBoolean("asked_default", false)) return
+    p.edit().putBoolean("asked_default", true).apply()
+    AlertDialog.Builder(this)
+      .setMessage(R.string.nika_ph_def_ask)
+      .setPositiveButton(R.string.nika_ph_def_yes) { _, _ -> NikaPhone.requestDefault(this, REQ_DEFAULT) }
+      .setNegativeButton(R.string.nika_ph_def_later, null)
+      .show()
+  }
+
+  // ---- the menu
+
+  private fun showMenu() {
+    val labels = ArrayList<String>()
+    val acts = ArrayList<Runnable>()
+    labels.add(getString(R.string.nika_ph_settings))
+    acts.add(Runnable { startActivity(Intent(this, NikaPhoneSettingsActivity::class.java)) })
+    if (!NikaPhone.isDefault(this)) {
+      labels.add(getString(R.string.nika_ph_make_default))
+      acts.add(Runnable { NikaPhone.requestDefault(this, REQ_DEFAULT) })
+    }
+    labels.add(getString(R.string.nika_ph_upd_check))
+    acts.add(Runnable { Updater.check(this, true) { text -> say(text) } })
+    AlertDialog.Builder(this)
+      .setTitle(R.string.nika_ph_menu)
+      .setItems(labels.toTypedArray()) { _, which -> acts[which].run() }
+      .show()
+  }
+
+  // ---- calls and the choice of the SIM card
+
+  private fun callTyped() {
+    val n = numberField.text.toString().trim()
+    if (n.isEmpty()) {
+      toast(R.string.nika_ph_enter_number)
+      return
+    }
+    startCall(n)
+  }
+
+  private fun addTyped() {
+    addContactDialog(numberField.text.toString().trim())
+  }
+
+  /** One press on a row: the offer to call. */
+  private fun askCall(title: String, number: String) {
+    if (number.isEmpty()) return
+    AlertDialog.Builder(this)
+      .setTitle(title)
+      .setPositiveButton(R.string.nika_ph_call) { _, _ -> startCall(number) }
+      .setNegativeButton(R.string.nika_ph_cancel, null)
+      .show()
+  }
+
+  private fun callContact(c: NikaContacts.Contact) {
+    chooseNumber(c) { number -> askCall(c.name, number) }
+  }
+
+  private fun chooseNumber(c: NikaContacts.Contact, then: (String) -> Unit) {
+    if (c.numbers.size == 1) {
+      then(c.numbers[0])
+      return
+    }
+    AlertDialog.Builder(this)
+      .setTitle(R.string.nika_ph_pick_number)
+      .setItems(c.numbers.toTypedArray()) { _, which -> then(c.numbers[which]) }
+      .show()
+  }
+
+  /** Places a call. With several SIM cards: uses the saved one or asks. */
+  private fun startCall(number: String) {
+    if (checkSelfPermission(Manifest.permission.CALL_PHONE) != PackageManager.PERMISSION_GRANTED) {
+      askPermissions()
+      return
+    }
+    val accounts = NikaPhone.accounts(this)
+    if (accounts.size < 2) {
+      doCall(number, null)
+      return
+    }
+    val saved = NikaPhone.savedAccount(this)
+    if (saved != null) {
+      doCall(number, saved)
+      return
+    }
+    val labels = ArrayList<String>()
+    for (i in 0 until accounts.size) labels.add(NikaPhone.accountLabel(this, i, accounts[i]))
+    for (i in 0 until accounts.size) labels.add(getString(R.string.nika_ph_sim_always, NikaPhone.accountLabel(this, i, accounts[i])))
+    AlertDialog.Builder(this)
+      .setTitle(R.string.nika_ph_sim_which)
+      .setItems(labels.toTypedArray()) { _, which ->
+        val h: PhoneAccountHandle = accounts[which % accounts.size]
+        if (which >= accounts.size) NikaPhone.setSavedAccount(this, h)
+        doCall(number, h)
+      }
+      .show()
+  }
+
+  private fun doCall(number: String, h: PhoneAccountHandle?) {
+    if (!NikaPhone.placeCall(this, number, h)) toast(R.string.nika_ph_failed)
+  }
+
+  // ---- speed dial
+
+  private fun speedList() {
+    val digits = "1234567890"
+    val labels = ArrayList<String>()
+    val numbers = ArrayList<String>()
+    for (d in digits) {
+      val n = NikaPhone.speedNumber(this, d)
+      if (n != null) {
+        val name = NikaPhone.speedName(this, d)
+        labels.add(d.toString() + ": " + (if (name.isEmpty()) n else name))
+        numbers.add(n)
+      }
+    }
+    if (labels.isEmpty()) {
+      toast(R.string.nika_ph_speed_none)
+      return
+    }
+    AlertDialog.Builder(this)
+      .setTitle(R.string.nika_ph_speed)
+      .setItems(labels.toTypedArray()) { _, which -> startCall(numbers[which]) }
+      .show()
+  }
+
+  /** A digit held in the empty number field calls the number of the speed dial. */
+  override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+    try {
+      if (tab == 0 && numberField.hasFocus() && event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 1) {
+        val ch = NikaPhone.digitChar(event.keyCode)
+        if (ch != null && ch >= '0' && ch <= '9' && numberField.text.length <= 1) {
+          val n = NikaPhone.speedNumber(this, ch)
+          if (n != null) {
+            numberField.setText("")
+            startCall(n)
+            return true
+          }
+        }
+      }
+    } catch (e: Throwable) {
+      // an ordinary key then
+    }
+    return super.dispatchKeyEvent(event)
+  }
+
+  // ---- recent calls
+
+  private fun loadRecents() {
+    Thread {
+        val list = NikaCallLog.load(this, null)
+        runOnUiThread {
+          recentDenied = (list == null)
+          recents = list ?: ArrayList<NikaCallLog.Item>()
+          renderRecents()
+        }
+      }
+      .start()
+  }
+
+  private fun renderRecents() {
+    val texts = ArrayList<String>()
+    for (item in recents) texts.add(NikaCallLog.describe(this, item))
+    val layout = if (recentMulti) android.R.layout.simple_list_item_multiple_choice else android.R.layout.simple_list_item_1
+    recentList.choiceMode = if (recentMulti) ListView.CHOICE_MODE_MULTIPLE else ListView.CHOICE_MODE_NONE
+    recentList.adapter = ArrayAdapter<String>(this, layout, texts)
+    recentBar.visibility = if (recentMulti) View.VISIBLE else View.GONE
+    recentEmpty.text = getString(if (recentDenied) R.string.nika_ph_no_perm else R.string.nika_ph_no_calls)
+    recentEmpty.visibility = if (texts.isEmpty()) View.VISIBLE else View.GONE
+  }
+
+  private fun recentMenu(pos: Int) {
+    val item = recents.getOrNull(pos) ?: return
+    val labels = ArrayList<String>()
+    val acts = ArrayList<Runnable>()
+    labels.add(getString(R.string.nika_ph_call))
+    acts.add(Runnable { startCall(item.number) })
+    if (NikaPhone.on(this, "r_journal")) {
+      labels.add(getString(R.string.nika_ph_m_journal))
+      acts.add(Runnable { journal(item) })
+    }
+    if (NikaPhone.on(this, "r_multi")) {
+      labels.add(getString(R.string.nika_ph_m_multi))
+      acts.add(Runnable {
+        recentMulti = true
+        renderRecents()
+        recentList.setItemChecked(pos, true)
+      })
+    }
+    if (NikaPhone.on(this, "r_delete")) {
+      labels.add(getString(R.string.nika_ph_m_delete))
+      acts.add(Runnable { confirmDelete(1) { NikaCallLog.delete(this, listOf(item.id)); loadRecents() } })
+    }
+    if (NikaPhone.on(this, "r_copy")) {
+      labels.add(getString(R.string.nika_ph_m_copy))
+      acts.add(Runnable { copyText(item.number) })
+    }
+    if (NikaPhone.on(this, "r_add")) {
+      labels.add(getString(R.string.nika_ph_add_contact))
+      acts.add(Runnable { addContactDialog(item.number) })
+    }
+    if (NikaPhone.on(this, "r_sms")) {
+      labels.add(getString(R.string.nika_ph_m_sms))
+      acts.add(Runnable { sms(item.number) })
+    }
+    AlertDialog.Builder(this)
+      .setTitle(NikaCallLog.who(this, item))
+      .setItems(labels.toTypedArray()) { _, which -> acts[which].run() }
+      .show()
+  }
+
+  private fun journal(item: NikaCallLog.Item) {
+    val list = NikaCallLog.load(this, item.number) ?: ArrayList<NikaCallLog.Item>()
+    val lines = ArrayList<String>()
+    for (x in list) {
+      val mins = x.duration / 60
+      val secs = x.duration % 60
+      lines.add(NikaCallLog.describe(this, x) + ", " + mins + ":" + (if (secs < 10) "0" else "") + secs)
+    }
+    AlertDialog.Builder(this)
+      .setTitle(getString(R.string.nika_ph_journal_title, list.size))
+      .setItems(lines.toTypedArray(), null)
+      .setPositiveButton(R.string.nika_ph_ok, null)
+      .show()
+  }
+
+  private fun deleteSelectedRecents() {
+    val checked = recentList.checkedItemPositions
+    val ids = ArrayList<Long>()
+    for (i in 0 until checked.size()) {
+      if (checked.valueAt(i)) {
+        val item = recents.getOrNull(checked.keyAt(i))
+        if (item != null) ids.add(item.id)
+      }
+    }
+    if (ids.isEmpty()) return
+    confirmDelete(ids.size) {
+      if (NikaCallLog.delete(this, ids)) toast(R.string.nika_ph_deleted) else toast(R.string.nika_ph_failed)
+      recentMulti = false
+      loadRecents()
+    }
+  }
+
+  // ---- contacts
+
+  private fun loadContacts() {
+    Thread {
+        val list = NikaContacts.load(this)
+        runOnUiThread {
+          contactDenied = (list == null)
+          allContacts = list ?: ArrayList<NikaContacts.Contact>()
+          applyFilter()
+        }
+      }
+      .start()
+  }
+
+  private fun applyFilter() {
+    val q = searchField.text.toString().trim().lowercase()
+    val digits = q.filter { it.isDigit() }
+    val out = ArrayList<NikaContacts.Contact>()
+    for (c in allContacts) {
+      var ok = q.isEmpty() || c.name.lowercase().contains(q)
+      if (!ok && digits.isNotEmpty()) {
+        for (n in c.numbers) {
+          if (n.filter { it.isDigit() }.contains(digits)) ok = true
+        }
+      }
+      if (ok) out.add(c)
+    }
+    shown = out
+    renderContacts()
+  }
+
+  private fun renderContacts() {
+    val texts = ArrayList<String>()
+    for (c in shown) texts.add(c.name)
+    val layout = if (contactMulti) android.R.layout.simple_list_item_multiple_choice else android.R.layout.simple_list_item_1
+    contactList.choiceMode = if (contactMulti) ListView.CHOICE_MODE_MULTIPLE else ListView.CHOICE_MODE_NONE
+    contactList.adapter = ArrayAdapter<String>(this, layout, texts)
+    contactBar.visibility = if (contactMulti) View.VISIBLE else View.GONE
+    contactEmpty.text = getString(if (contactDenied) R.string.nika_ph_no_perm else R.string.nika_ph_no_contacts)
+    contactEmpty.visibility = if (texts.isEmpty()) View.VISIBLE else View.GONE
+  }
+
+  private fun contactMenu(pos: Int) {
+    val c = shown.getOrNull(pos) ?: return
+    val labels = ArrayList<String>()
+    val acts = ArrayList<Runnable>()
+    labels.add(getString(R.string.nika_ph_call))
+    acts.add(Runnable { chooseNumber(c) { n -> startCall(n) } })
+    if (NikaPhone.on(this, "c_copy")) {
+      labels.add(getString(R.string.nika_ph_m_copy))
+      acts.add(Runnable { chooseNumber(c) { n -> copyText(n) } })
+    }
+    if (NikaPhone.on(this, "c_rename")) {
+      labels.add(getString(R.string.nika_ph_m_rename))
+      acts.add(Runnable { renameDialog(c) })
+    }
+    if (NikaPhone.on(this, "c_multi")) {
+      labels.add(getString(R.string.nika_ph_m_multi))
+      acts.add(Runnable {
+        contactMulti = true
+        renderContacts()
+        contactList.setItemChecked(pos, true)
+      })
+    }
+    if (NikaPhone.on(this, "c_delete")) {
+      labels.add(getString(R.string.nika_ph_m_del_contact))
+      acts.add(Runnable {
+        confirmDelete(1) {
+          if (NikaContacts.delete(this, c.id)) toast(R.string.nika_ph_deleted) else toast(R.string.nika_ph_failed)
+          loadContacts()
+        }
+      })
+    }
+    if (NikaPhone.on(this, "c_sms")) {
+      labels.add(getString(R.string.nika_ph_m_sms))
+      acts.add(Runnable { chooseNumber(c) { n -> sms(n) } })
+    }
+    AlertDialog.Builder(this)
+      .setTitle(c.name)
+      .setItems(labels.toTypedArray()) { _, which -> acts[which].run() }
+      .show()
+  }
+
+  private fun deleteSelectedContacts() {
+    val checked = contactList.checkedItemPositions
+    val ids = ArrayList<Long>()
+    for (i in 0 until checked.size()) {
+      if (checked.valueAt(i)) {
+        val c = shown.getOrNull(checked.keyAt(i))
+        if (c != null) ids.add(c.id)
+      }
+    }
+    if (ids.isEmpty()) return
+    confirmDelete(ids.size) {
+      var bad = false
+      for (id in ids) {
+        if (!NikaContacts.delete(this, id)) bad = true
+      }
+      toast(if (bad) R.string.nika_ph_failed else R.string.nika_ph_deleted)
+      contactMulti = false
+      loadContacts()
+    }
+  }
+
+  private fun renameDialog(c: NikaContacts.Contact) {
+    val field = EditText(this)
+    field.setText(c.name)
+    field.setSelection(field.text.length)
+    field.hint = getString(R.string.nika_ph_name_hint)
+    AlertDialog.Builder(this)
+      .setTitle(R.string.nika_ph_m_rename)
+      .setView(field)
+      .setPositiveButton(R.string.nika_ph_save) { _, _ ->
+        val name = field.text.toString().trim()
+        if (name.isNotEmpty()) {
+          if (NikaContacts.rename(this, c.id, name)) toast(R.string.nika_ph_saved) else toast(R.string.nika_ph_failed)
+          loadContacts()
+        }
+      }
+      .setNegativeButton(R.string.nika_ph_cancel, null)
+      .show()
+  }
+
+  /** The new contact: the name and the number. */
+  private fun addContactDialog(number: String) {
+    val box = LinearLayout(this)
+    box.orientation = LinearLayout.VERTICAL
+    val name = EditText(this)
+    name.hint = getString(R.string.nika_ph_name_hint)
+    name.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_WORDS
+    val num = EditText(this)
+    num.hint = getString(R.string.nika_ph_number_hint)
+    num.inputType = InputType.TYPE_CLASS_PHONE
+    num.setText(number)
+    box.addView(name)
+    box.addView(num)
+    AlertDialog.Builder(this)
+      .setTitle(R.string.nika_ph_new_contact)
+      .setView(box)
+      .setPositiveButton(R.string.nika_ph_save) { _, _ ->
+        val n = name.text.toString().trim()
+        val p = num.text.toString().trim()
+        if (n.isNotEmpty() && p.isNotEmpty()) {
+          if (NikaContacts.add(this, n, p)) toast(R.string.nika_ph_saved) else toast(R.string.nika_ph_failed)
+          if (tab == 2) loadContacts()
+        }
+      }
+      .setNegativeButton(R.string.nika_ph_cancel, null)
+      .show()
+  }
+
+  // ---- small things
+
+  private fun confirmDelete(count: Int, action: () -> Unit) {
+    AlertDialog.Builder(this)
+      .setMessage(getString(R.string.nika_ph_confirm_delete, count))
+      .setPositiveButton(R.string.nika_ph_delete) { _, _ -> action() }
+      .setNegativeButton(R.string.nika_ph_cancel, null)
+      .show()
+  }
+
+  private fun copyText(text: String) {
+    try {
+      val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+      cm.setPrimaryClip(ClipData.newPlainText("number", text))
+      toast(R.string.nika_ph_copied)
+    } catch (e: Throwable) {
+      toast(R.string.nika_ph_failed)
+    }
+  }
+
+  private fun sms(number: String) {
+    try {
+      startActivity(Intent(Intent.ACTION_SENDTO, Uri.fromParts("smsto", number, null)))
+    } catch (e: Throwable) {
+      toast(R.string.nika_ph_failed)
+    }
+  }
+}
