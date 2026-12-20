@@ -1,0 +1,10 @@
+apk/
+logs/
+error.txt
+nika-phone-log.txt
+.gradle/
+android/.gradle/
+android/app/build/
+android/build/
+
+builds/
